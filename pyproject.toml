@@ -70,15 +70,11 @@ lint = [
   "pathspec~=1.1.0",
   "radon~=6.0",
   "ruff>=0.13,<1.0",
-  "ty>=0.0.4,<1.0",
+  "ty~=1.2",
   # "types-python-dateutil~=4.0",
   "vulture~=2.3",
 ]
-test = [
-  "coverage~=7.0",
-  "pytest-cov~=7.0",
-  "pytest-xdist~=3.8",
-]
+test = ["coverage~=7.0", "pytest-cov~=7.0", "pytest-xdist~=3.8"]
 docs = ["zensical~=0.1"]
 ci = ["requests~=2.32"]
 
