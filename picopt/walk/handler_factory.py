@@ -27,6 +27,7 @@ Handler-class selection rules for an input :class:`FileFormat` ``ff``:
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -44,6 +45,7 @@ from picopt.walk.detect_format import detect_format
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from pathlib import Path
 
     from picopt.config.settings import PicoptSettings
     from picopt.log.reporter import Reporter
@@ -99,6 +101,24 @@ def _misnamed_message(file_format: FileFormat, claimed: str) -> str:
     return message
 
 
+def name_key(path_info: PathInfo, path: Path | str) -> str:
+    """Return a name for comparing paths the way the filesystem does."""
+    key = os.path.normcase(path)
+    return key if path_info.is_case_sensitive else key.lower()
+
+
+def _conversion_path(handler: Handler) -> Path | None:
+    """Return the new path a converting handler writes, or None if it keeps it."""
+    final_path = handler.final_path
+    if isinstance(handler, ContainerHandler):
+        # Archives convert in the repack pass, under the repack handler's suffix.
+        repack_handler_class = handler.repack_handler_class
+        if repack_handler_class and repack_handler_class is not type(handler):
+            suffix = repack_handler_class.get_output_suffix(handler.path_info)
+            final_path = Handler.compute_final_path(handler.original_path, suffix)
+    return final_path if final_path != handler.original_path else None
+
+
 class HandlerFactory:
     """Handler factory for creating format-appropriate handlers."""
 
@@ -106,6 +126,8 @@ class HandlerFactory:
         """Initialize with config and reporter."""
         self._config: PicoptSettings = config
         self._reporter: Reporter = reporter
+        # Paths that files converted earlier in this run will be written to.
+        self._conversion_paths: set[str] = set()
 
     def _lookup_route(
         self,
@@ -151,6 +173,8 @@ class HandlerFactory:
         config: PicoptSettings,
         path_info: PathInfo,
         file_format: FileFormat,
+        *,
+        convert: bool,
     ) -> type[ContainerHandler] | None:
         """Get the repack handler class or None if not configured."""
         repack_handler_class: type[ContainerHandler] | None = None
@@ -158,7 +182,7 @@ class HandlerFactory:
             picked = self._pick_handler_class(
                 config,
                 file_format,
-                convert=path_info.convert,
+                convert=convert,
                 repack=True,
             )
             if picked is not None and issubclass(picked, ContainerHandler):
@@ -230,28 +254,18 @@ class HandlerFactory:
             self._warn_if_misnamed(config, path_info, file_format)
         return file_format, handler_cls, info
 
-    def create_handler(
+    def _build_handler(
         self,
+        config: PicoptSettings,
         path_info: PathInfo,
-        timestamps: Grove | None = None,
-        settings: PicoptSettings | None = None,
+        file_format: FileFormat,
+        info: Mapping[str, Any],
+        timestamps: Grove | None,
+        *,
+        convert: bool,
     ) -> Handler | None:
-        """
-        Return a handler for the image format.
-
-        ``settings`` carries a directory's resolved ``.picopt.yaml``
-        configuration; the handler is constructed with it so per-directory
-        options travel into workers and archive members.
-        """
-        if path_info.noop:
-            return None
-
-        config = settings or self._config
-        file_format, handler_cls, info = self._create_handler_get_class_and_format(
-            config, path_info
-        )
-
-        if not handler_cls or not file_format:
+        handler_cls = self._pick_handler_class(config, file_format, convert=convert)
+        if not handler_cls:
             return None
 
         kwargs: dict[str, Any] = {}
@@ -259,7 +273,7 @@ class HandlerFactory:
             kwargs["info"] = info
         if issubclass(handler_cls, ContainerHandler):
             repack_handler_class = self._get_repack_handler_class(
-                config, path_info, file_format
+                config, path_info, file_format, convert=convert
             )
             if repack_handler_class:
                 kwargs["repack_handler_class"] = repack_handler_class
@@ -274,6 +288,78 @@ class HandlerFactory:
             input_file_format=file_format,
             **kwargs,
         )
+
+    def _is_conversion_blocked(
+        self, handler: Handler, entry_names: set[str] | None
+    ) -> bool:
+        """
+        Claim the path a conversion writes, unless another file has it.
+
+        Converting ``logo.png`` beside ``logo.webp`` would replace
+        ``logo.webp``, and ``icon.gif`` and ``icon.png`` would both become
+        ``icon.webp``. The first file in walk order gets the name. Archive
+        members check ``entry_names``, the container's member names plus
+        the names its converted members claimed.
+        """
+        conversion_path = _conversion_path(handler)
+        if conversion_path is None:
+            return False
+        path_info = handler.path_info
+        key = name_key(path_info, conversion_path)
+        if path_info.path is None:
+            claimed = entry_names if entry_names is not None else set()
+            blocked = key in claimed
+        else:
+            claimed = self._conversion_paths
+            blocked = key in claimed or os.path.lexists(conversion_path)
+        if blocked:
+            name = path_info.full_output_name()
+            message = f"not converted, it would overwrite {conversion_path.name}."
+            logger.warning(f"{name}: {message}")
+            if path_info.path is None:
+                message = f"{name}: {message}"
+            self._reporter.stats.record_warning(path_info.path, message)
+            self._reporter.progress.mark_warning()
+        else:
+            claimed.add(key)
+        return blocked
+
+    def create_handler(
+        self,
+        path_info: PathInfo,
+        timestamps: Grove | None = None,
+        settings: PicoptSettings | None = None,
+        entry_names: set[str] | None = None,
+    ) -> Handler | None:
+        """
+        Return a handler for the image format.
+
+        ``settings`` carries a directory's resolved ``.picopt.yaml``
+        configuration; the handler is constructed with it so per-directory
+        options travel into workers and archive members. ``entry_names``
+        holds the :func:`name_key` of every member of an archive member's
+        container, so a conversion can't overwrite one.
+        """
+        if path_info.noop:
+            return None
+
+        config = settings or self._config
+        file_format, handler_cls, info = self._create_handler_get_class_and_format(
+            config, path_info
+        )
+
+        if not handler_cls or not file_format:
+            return None
+
+        handler = self._build_handler(
+            config, path_info, file_format, info, timestamps, convert=path_info.convert
+        )
+        if handler and self._is_conversion_blocked(handler, entry_names):
+            # Optimize it in its own format instead, as without --convert-to.
+            handler = self._build_handler(
+                config, path_info, file_format, info, timestamps, convert=False
+            )
+        return handler
 
     @staticmethod
     def create_repack_handler(

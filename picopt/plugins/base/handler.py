@@ -93,13 +93,10 @@ class Handler(ABC):
         self.working_path: Path = self.original_path
 
         # Suffixes
-        default_suffix = (
-            self.SUFFIXES[0] if self.SUFFIXES else "." + self.OUTPUT_FORMAT_STR.lower()
+        self.output_suffix: str = self.get_output_suffix(path_info)
+        self.final_path: Path = self.compute_final_path(
+            self.original_path, self.output_suffix
         )
-        suffix = path_info.suffix()
-        kept = suffix.lower() in self.SUFFIXES or suffix.lower() in self.KEEP_SUFFIXES
-        self.output_suffix: str = suffix if kept else default_suffix
-        self.final_path: Path = self._compute_final_path()
 
         if self.config.preserve:
             self.path_info.stat()
@@ -109,12 +106,23 @@ class Handler(ABC):
         self._input_file_formats: frozenset[FileFormat] = self.INPUT_FILE_FORMATS
         self._original_mtime = self.path_info.mtime()
 
-    def _compute_final_path(self) -> Path:
+    @classmethod
+    def get_output_suffix(cls, path_info: PathInfo) -> str:
+        """Return the suffix this handler writes the file with."""
+        default_suffix = (
+            cls.SUFFIXES[0] if cls.SUFFIXES else "." + cls.OUTPUT_FORMAT_STR.lower()
+        )
+        suffix = path_info.suffix()
+        kept = suffix.lower() in cls.SUFFIXES or suffix.lower() in cls.KEEP_SUFFIXES
+        return suffix if kept else default_suffix
+
+    @staticmethod
+    def compute_final_path(original_path: Path, output_suffix: str) -> Path:
         """Compute the final path even if the original has multiple suffixes."""
-        final_path = self.original_path.with_suffix("")
+        final_path = original_path.with_suffix("")
         if final_path.suffix == DOUBLE_SUFFIX:
             final_path = final_path.with_suffix("")
-        return final_path.parent / (final_path.name + self.output_suffix)
+        return final_path.parent / (final_path.name + output_suffix)
 
     # ----------------------------------------------------------- subprocess
 
