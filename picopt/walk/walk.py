@@ -23,7 +23,7 @@ from picopt.path import PathInfo, is_path_ignored
 from picopt.plugins.base import ContainerHandler, Handler, ImageHandler
 from picopt.report import ReportStats
 from picopt.walk.grove import Grove
-from picopt.walk.handler_factory import HandlerFactory
+from picopt.walk.handler_factory import HandlerFactory, name_key
 from picopt.walk.legacy_timestamps import OldTimestamps
 from picopt.walk.scheduler import ContainerNode, OptimizeLeafJob, Scheduler
 from picopt.walk.skip import WalkSkipper
@@ -125,11 +125,18 @@ class Walk:
         self, sched: Scheduler, node: ContainerNode, children: list[PathInfo]
     ) -> None:
         """Bridge between scheduler and HandlerFactory for container children."""
+        # Skipped members are already in the optimized contents.
+        entry_names = {
+            name_key(path_info, path_info.name())
+            for path_info in (*children, *node.handler.get_optimized_contents())
+        }
         for path_info in children:
             try:
                 # Members inherit their container's (per-directory) config;
                 # nested containers pass it down automatically.
-                handler = self._create_handler(path_info, node.handler.config)
+                handler = self._create_handler(
+                    path_info, node.handler.config, entry_names
+                )
             except Exception as exc:
                 # A member that can't even be sniffed (e.g. a decompression
                 # bomb) is one error, not a run-ender. Pass it through
@@ -222,10 +229,13 @@ class Walk:
                 raise TypeError(msg)
 
     def _create_handler(
-        self, path_info: PathInfo, settings: PicoptSettings | None = None
+        self,
+        path_info: PathInfo,
+        settings: PicoptSettings | None = None,
+        entry_names: set[str] | None = None,
     ) -> Handler | None:
         handler = self._handler_factory.create_handler(
-            path_info, self._timestamps, settings=settings
+            path_info, self._timestamps, settings=settings, entry_names=entry_names
         )
         if handler is None:
             return None
